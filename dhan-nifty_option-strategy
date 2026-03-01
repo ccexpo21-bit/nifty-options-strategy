@@ -1,0 +1,582 @@
+# cell:1
+CLIENT_ID    = "1103915560"
+ACCESS_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJpc3MiOiJkaGFuIiwicGFydG5lcklkIjoiIiwiZXhwIjoxNzcyMjUxMTY4LCJpYXQiOjE3NzIxNjQ3NjgsInRva2VuQ29uc3VtZXJUeXBlIjoiU0VMRiIsIndlYmhvb2tVcmwiOiIiLCJkaGFuQ2xpZW50SWQiOiIxMTAzOTE1NTYwIn0.EEI0gpMVOThOa0wupjCvQG04SffZsiiM9lzVCtlPW8PD2BL6vuuLoHMtlfVR1eYOSPYfSMXUmg13Is3prvXkpA"
+
+SPOT_SECURITY_ID  = "13"
+SPOT_EXCHANGE     = "IDX_I"
+TIMEFRAME         = 3
+OPT_EXCHANGE      = "NSE_FNO"
+OPT_EXPIRY        = "2026-03-02"
+STRIKE_STEP       = 50
+LOT_SIZE          = 65
+SL_RS             = 1500
+TP_RS             = 3000
+SWING_LOOKBACK    = 5
+CLUSTER_DIST      = 0.3
+TOL_PCT           = 0.15
+MIN_TOUCHES       = 2
+R2_MIN_TOUCHES    = 2
+TL_MIN_TOUCHES    = 2
+TL_MIN_PIVOTS     = 2
+LOOKBACK_BARS     = 200
+REFRESH_MINS      = 30
+RSI_LEN           = 14
+RSI_BULL          = 55.0
+RSI_BEAR          = 45.0
+VOL_MA_LEN        = 15
+ST_LEN            = 1
+ST_FACTOR         = 1.0
+EXIT_HOUR         = 15
+EXIT_MIN          = 15
+CHECK_EVERY       = 30
+MAX_TRADES_PER_DAY = 1
+SL_PTS            = round(SL_RS / LOT_SIZE, 2)
+TP_PTS            = round(TP_RS / LOT_SIZE, 2)
+
+print(f"Settings loaded  |  SL={SL_PTS}pts  TP={TP_PTS}pts  Lot={LOT_SIZE}")
+
+# cell:2
+import time
+import numpy as np
+import pandas as pd
+from scipy.signal import argrelextrema
+from datetime import datetime, time as dtime
+from colorama import Fore, Style, init
+from dhanhq import dhanhq
+
+init(autoreset=True)
+
+LEVELS = {
+    'R1':0.0,'R2':0.0,'S1':0.0,'S2':0.0,
+    'HH':0.0,'LL':0.0,
+    'PDH':0.0,'PDL':0.0,'PDC':0.0,
+    'R1tc':0,'R2tc':0,'S1tc':0,'S2tc':0,
+    'bull_tl':None,'bear_tl':None,
+    'detected_at':None
+}
+
+dhan = dhanhq(CLIENT_ID, ACCESS_TOKEN)
+
+def log(msg, tag='INFO'):
+    ts = datetime.now().strftime('%H:%M:%S')
+    print(f'  [{ts}] [{tag}]  {msg}')
+
+def fetch_candles():
+    try:
+        resp = dhan.intraday_minute_data(
+            security_id=SPOT_SECURITY_ID,
+            exchange_segment=SPOT_EXCHANGE,
+            instrument_type='INDEX'
+        )
+        if resp and 'data' in resp:
+            df = pd.DataFrame(resp['data'])
+            df.columns = [c.lower() for c in df.columns]
+            df['timestamp'] = pd.to_datetime(df['timestamp'])
+            df = df.set_index('timestamp')[['open','high','low','close','volume']].astype(float)
+            if TIMEFRAME > 1:
+                df = df.resample(f'{TIMEFRAME}min').agg({
+                    'open':'first','high':'max','low':'min',
+                    'close':'last','volume':'sum'
+                }).dropna()
+            return df.tail(LOOKBACK_BARS)
+    except Exception as e:
+        log(f'Fetch error: {e}','ERR')
+    return None
+
+def get_pdh_pdl_pdc(df):
+    try:
+        df_copy = df.copy()
+        df_copy['date'] = df_copy.index.date
+        today = df_copy['date'].iloc[-1]
+        prev_day = df_copy[df_copy['date'] < today]
+        if len(prev_day) == 0:
+            return 0.0, 0.0, 0.0
+        last_date = prev_day['date'].iloc[-1]
+        prev = prev_day[prev_day['date'] == last_date]
+        PDH = prev['high'].max()
+        PDL = prev['low'].min()
+        PDC = prev['close'].iloc[-1]
+        return round(PDH,2), round(PDL,2), round(PDC,2)
+    except:
+        return 0.0, 0.0, 0.0
+
+def get_atm_strike(spot_price, option_type):
+    try:
+        df_master = pd.read_csv("dhan_master.csv", low_memory=False)
+        df_master['SEM_EXPIRY_DATE'] = pd.to_datetime(
+            df_master['SEM_EXPIRY_DATE'], errors='coerce', format='mixed'
+        )
+        expiry_date = pd.Timestamp(OPT_EXPIRY).date()
+        opts = df_master[
+            (df_master['SEM_TRADING_SYMBOL'].str.contains('NIFTY', na=False)) &
+            (df_master['SEM_INSTRUMENT_NAME'] == 'OPTIDX') &
+            (~df_master['SEM_TRADING_SYMBOL'].str.contains('BANKNIFTY|FINNIFTY|MIDCPNIFTY', na=False)) &
+            (df_master['SEM_EXPIRY_DATE'].dt.date == expiry_date) &
+            (df_master['SEM_OPTION_TYPE'] == option_type)
+        ].copy()
+        if opts.empty:
+            log(f'No {option_type} found for {OPT_EXPIRY}','ERR')
+            return None, None
+        opts['distance'] = abs(opts['SEM_STRIKE_PRICE'] - spot_price)
+        atm = opts.loc[opts['distance'].idxmin()]
+        return str(atm['SEM_SMST_SECURITY_ID']), atm['SEM_TRADING_SYMBOL']
+    except Exception as e:
+        log(f'ATM strike error: {e}','ERR')
+        return None, None
+
+def calc_rsi(series):
+    delta    = series.diff()
+    gain     = delta.clip(lower=0)
+    loss     = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1/RSI_LEN, min_periods=RSI_LEN, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/RSI_LEN, min_periods=RSI_LEN, adjust=False).mean()
+    rs       = avg_gain / avg_loss.replace(0, np.nan)
+    return (100 - (100/(1+rs))).round(2)
+
+def calc_supertrend(df):
+    hl2 = (df['high'] + df['low']) / 2
+    tr  = pd.concat([
+              df['high'] - df['low'],
+              (df['high'] - df['close'].shift(1)).abs(),
+              (df['low']  - df['close'].shift(1)).abs()
+          ], axis=1).max(axis=1)
+    atr   = tr.ewm(alpha=1/ST_LEN, min_periods=ST_LEN, adjust=False).mean()
+    up    = hl2 + ST_FACTOR * atr
+    dn    = hl2 - ST_FACTOR * atr
+    trend = pd.Series(1, index=df.index)
+    st    = pd.Series(np.nan, index=df.index)
+    for i in range(1, len(df)):
+        dn.iloc[i] = dn.iloc[i] if dn.iloc[i] > dn.iloc[i-1] or df['close'].iloc[i-1] < dn.iloc[i-1] else dn.iloc[i-1]
+        up.iloc[i] = up.iloc[i] if up.iloc[i] < up.iloc[i-1] or df['close'].iloc[i-1] > up.iloc[i-1] else up.iloc[i-1]
+        if st.iloc[i-1] == up.iloc[i-1]:
+            trend.iloc[i] = 1 if df['close'].iloc[i] > up.iloc[i] else -1
+        else:
+            trend.iloc[i] = -1 if df['close'].iloc[i] < dn.iloc[i] else 1
+        st.iloc[i] = dn.iloc[i] if trend.iloc[i] == 1 else up.iloc[i]
+    return trend < 0
+
+def calc_vol_ma(series):
+    return series.rolling(VOL_MA_LEN).mean()
+
+def near(price, level):
+    if not level: return False
+    return abs(price - level) / level * 100 <= TOL_PCT
+
+def near_tl(price, tl):
+    if tl is None: return False
+    return abs(price - tl['price_now']) / tl['price_now'] * 100 <= TOL_PCT
+
+def near_bull_tl(price, tl):
+    if tl is None: return False
+    return abs(price - tl['price_now']) / tl['price_now'] * 100 <= TOL_PCT
+
+def near_bear_tl(price, tl):
+    if tl is None: return False
+    return abs(price - tl['price_now']) / tl['price_now'] * 100 <= TOL_PCT
+
+def tl_broke_down(df, tl):
+    if tl is None: return False
+    curr_close = df['close'].iloc[-1]
+    tl_val     = tl['price_now']
+    tol        = tl_val * TOL_PCT / 100
+    return curr_close < tl_val - tol * 2
+
+def tl_broke_up(df, tl):
+    if tl is None: return False
+    curr_close = df['close'].iloc[-1]
+    tl_val     = tl['price_now']
+    tol        = tl_val * TOL_PCT / 100
+    return curr_close > tl_val + tol * 2
+
+def _cluster(prices):
+    if not prices: return []
+    prices = sorted(prices)
+    out, grp = [], [prices[0]]
+    for p in prices[1:]:
+        if abs(p - grp[-1]) / grp[-1] * 100 <= CLUSTER_DIST:
+            grp.append(p)
+        else:
+            out.append(round(sum(grp)/len(grp), 2))
+            grp = [p]
+    out.append(round(sum(grp)/len(grp), 2))
+    return out
+
+def _count_level_touches(df, level, side):
+    tol = level * TOL_PCT / 100
+    hi, lo, cl = df['high'].values, df['low'].values, df['close'].values
+    touches, in_zone = 0, False
+    for i in range(len(df)):
+        entering      = (hi[i] >= level - tol if side=='resistance' else lo[i] <= level + tol) and not in_zone
+        reversed_away = (cl[i] < level - tol*2 if side=='resistance' else cl[i] > level + tol*2)
+        broke_thru    = (cl[i] > level + tol   if side=='resistance' else cl[i] < level - tol)
+        if entering: in_zone = True
+        elif in_zone:
+            if reversed_away: touches += 1; in_zone = False
+            elif broke_thru:  in_zone = False
+    return touches
+
+def _count_tl_touches(df, slope, intercept, direction):
+    hi, lo, cl = df['high'].values, df['low'].values, df['close'].values
+    touches, in_zone = 0, False
+    for i in range(len(df)):
+        tl  = slope * i + intercept
+        tol = tl * TOL_PCT / 100
+        if direction == 'bull':
+            if lo[i] <= tl + tol and lo[i] >= tl - tol*3 and not in_zone: in_zone = True
+            elif in_zone:
+                if cl[i] > tl + tol: touches += 1; in_zone = False
+                elif cl[i] < tl - tol*3: in_zone = False
+        else:
+            if hi[i] >= tl - tol and hi[i] <= tl + tol*3 and not in_zone: in_zone = True
+            elif in_zone:
+                if cl[i] < tl - tol: touches += 1; in_zone = False
+                elif cl[i] > tl + tol*3: in_zone = False
+    return touches
+
+def _fit_line(xs, ys):
+    x  = np.array(xs, dtype=float)
+    y  = np.array(ys, dtype=float)
+    A  = np.vstack([x, np.ones(len(x))]).T
+    s, ic = np.linalg.lstsq(A, y, rcond=None)[0]
+    y_pred = s*x + ic
+    ss_res = np.sum((y-y_pred)**2)
+    ss_tot = np.sum((y-y.mean())**2)
+    r2 = 1 - ss_res/ss_tot if ss_tot > 0 else 1.0
+    return round(s,4), round(ic,4), round(r2,4)
+
+def _best_trendline(df, pivot_list, direction):
+    n, best = len(df), None
+    for start in range(len(pivot_list)-1):
+        seq = [pivot_list[start]]
+        for j in range(start+1, len(pivot_list)):
+            if direction=='bull' and pivot_list[j][1] > seq[-1][1]: seq.append(pivot_list[j])
+            elif direction=='bear' and pivot_list[j][1] < seq[-1][1]: seq.append(pivot_list[j])
+        if len(seq) < TL_MIN_PIVOTS: continue
+        slope, ic, r2 = _fit_line([p[0] for p in seq], [p[1] for p in seq])
+        if direction=='bull' and slope <= 0: continue
+        if direction=='bear' and slope >= 0: continue
+        tc = _count_tl_touches(df, slope, ic, direction)
+        if tc < TL_MIN_TOUCHES: continue
+        score = tc * r2
+        if best is None or score > best['score']:
+            p1, p2 = seq[0], seq[-1]
+            best = {
+                'slope':slope,'intercept':ic,'r2':r2,
+                'touches':tc,'score':score,
+                'price_now':round(slope*(n-1)+ic,2),
+                'direction':'BULLISH' if direction=='bull' else 'BEARISH',
+                'pivots':len(seq),
+                'p1_price':round(p1[1],2),'p1_bar_ago':n-1-p1[0],
+                'p2_price':round(p2[1],2),'p2_bar_ago':n-1-p2[0],
+            }
+    return best
+
+def detect_all_levels(df):
+    curr   = df['close'].iloc[-1]
+    sh_idx = list(argrelextrema(df['high'].values, np.greater_equal, order=SWING_LOOKBACK)[0])
+    sl_idx = list(argrelextrema(df['low'].values,  np.less_equal,    order=SWING_LOOKBACK)[0])
+    sh_idx = [i for i in sh_idx if SWING_LOOKBACK <= i <= len(df)-SWING_LOOKBACK-1]
+    sl_idx = [i for i in sl_idx if SWING_LOOKBACK <= i <= len(df)-SWING_LOOKBACK-1]
+    res_cand = _cluster([df['high'].iloc[i] for i in sh_idx])
+    sup_cand = _cluster([df['low'].iloc[i]  for i in sl_idx])
+    res_sc = sorted([(lv,_count_level_touches(df,lv,'resistance')) for lv in res_cand if lv>curr], key=lambda x:x[0])
+    sup_sc = sorted([(lv,_count_level_touches(df,lv,'support'))    for lv in sup_cand if lv<curr], key=lambda x:-x[0])
+    r1_p = [(lv,tc) for lv,tc in res_sc if tc>=MIN_TOUCHES]
+    r2_p = [(lv,tc) for lv,tc in res_sc if tc>=R2_MIN_TOUCHES]
+    s1_p = [(lv,tc) for lv,tc in sup_sc if tc>=MIN_TOUCHES]
+    s2_p = [(lv,tc) for lv,tc in sup_sc if tc>=R2_MIN_TOUCHES]
+    R1,R1tc = r1_p[0] if r1_p else (0.0,0)
+    R2,R2tc = next(((lv,tc) for lv,tc in r2_p if lv!=R1),(0.0,0))
+    S1,S1tc = s1_p[0] if s1_p else (0.0,0)
+    S2,S2tc = next(((lv,tc) for lv,tc in s2_p if lv!=S1),(0.0,0))
+    all_sh = sorted([df['high'].iloc[i] for i in sh_idx],reverse=True)
+    all_sl = sorted([df['low'].iloc[i]  for i in sl_idx])
+    HH = all_sh[0] if all_sh else 0.0
+    LL = all_sl[0] if all_sl else 0.0
+    low_piv  = sorted([(i,df['low'].iloc[i])  for i in sl_idx],key=lambda x:x[0])
+    high_piv = sorted([(i,df['high'].iloc[i]) for i in sh_idx],key=lambda x:x[0])
+    bull_tl  = _best_trendline(df, low_piv,  'bull')
+    bear_tl  = _best_trendline(df, high_piv, 'bear')
+    PDH, PDL, PDC = get_pdh_pdl_pdc(df)
+    return {
+        'R1':R1,'R1tc':R1tc,'R2':R2,'R2tc':R2tc,
+        'S1':S1,'S1tc':S1tc,'S2':S2,'S2tc':S2tc,
+        'HH':HH,'LL':LL,'PDH':PDH,'PDL':PDL,'PDC':PDC,
+        'bull_tl':bull_tl,'bear_tl':bear_tl,
+        'detected_at':datetime.now()
+    }
+
+def print_levels(lvl):
+    print('\n' + '='*55)
+    print(f"  LEVELS  [{lvl['detected_at'].strftime('%H:%M:%S')}]")
+    print('='*55)
+    print(f"  PDH={lvl['PDH']:.2f}  PDL={lvl['PDL']:.2f}  PDC={lvl['PDC']:.2f}")
+    print(f"  R1={lvl['R1']:.2f} [{lvl['R1tc']}tc]" if lvl['R1'] else '  R1=--')
+    print(f"  R2={lvl['R2']:.2f} [{lvl['R2tc']}tc]" if lvl['R2'] else '  R2=--')
+    print(f"  S1={lvl['S1']:.2f} [{lvl['S1tc']}tc]" if lvl['S1'] else '  S1=--')
+    print(f"  S2={lvl['S2']:.2f} [{lvl['S2tc']}tc]" if lvl['S2'] else '  S2=--')
+    tl = lvl['bull_tl']
+    print(f"  BULL TL={tl['price_now']:.2f} [{tl['touches']}tc]" if tl else '  BULL TL=--')
+    tl = lvl['bear_tl']
+    print(f"  BEAR TL={tl['price_now']:.2f} [{tl['touches']}tc]" if tl else '  BEAR TL=--')
+    print('='*55+'\n')
+
+def check_signal(df, lvl):
+    if len(df) < RSI_LEN + 5: return '', 0, ''
+    df = df.copy()
+    df['rsi']    = calc_rsi(df['close'])
+    df['st']     = calc_supertrend(df)
+    df['vol_ma'] = calc_vol_ma(df['volume'])
+    curr  = df.iloc[-1]
+    prev  = df.iloc[-2]
+    price = curr['close']
+    rsi_v = curr['rsi']
+    st_bull = bool(curr['st'])
+    st_bear = not st_bull
+    bull_c  = curr['close'] > curr['open']
+    bear_c  = curr['close'] < curr['open']
+    vol_ok  = curr['volume'] > curr['vol_ma']
+    PDH = lvl['PDH']; PDL = lvl['PDL']
+    btl = lvl['bull_tl']; brl = lvl['bear_tl']
+    S1  = lvl['S1'];  R1  = lvl['R1']
+    above_pdh    = price > PDH > 0
+    below_pdl    = price < PDL > 0
+    inside_zone  = PDH > 0 and PDL > 0 and PDL < price < PDH
+    pdh_breakout = prev['close'] > PDH > 0
+    pdh_retest   = near(price, PDH) and bull_c
+    pdl_breakout = prev['close'] < PDL > 0
+    pdl_retest   = near(price, PDL) and bear_c
+
+    # ── 10 SIGNALS — S1c and S2c duplicates removed ──
+    s1  = pdh_breakout and pdh_retest and rsi_v>RSI_BULL and st_bull and vol_ok
+    s2  = pdl_breakout and pdl_retest and rsi_v<RSI_BEAR and st_bear and vol_ok
+    s4  = (inside_zone or below_pdl) and tl_broke_down(df,btl) and bear_c and vol_ok
+    s5  = (inside_zone or above_pdh) and tl_broke_up(df,brl) and bull_c and vol_ok
+    s1b = above_pdh and R1>0 and prev['close']>R1 and near(price,R1) and bull_c and rsi_v>RSI_BULL and st_bull and vol_ok
+    s2b = below_pdl and S1>0 and prev['close']<S1 and near(price,S1) and bear_c and rsi_v<RSI_BEAR and st_bear and vol_ok
+    s6  = btl is not None and near_bull_tl(curr['low'],btl) and bull_c and vol_ok
+    s7  = brl is not None and near_bear_tl(curr['high'],brl) and bear_c and vol_ok
+    s8  = inside_zone and R1>0 and prev['close']>R1 and near(price,R1) and bull_c and rsi_v>RSI_BULL and st_bull and vol_ok
+    s9  = inside_zone and S1>0 and prev['close']<S1 and near(price,S1) and bear_c and rsi_v<RSI_BEAR and st_bear and vol_ok
+
+    if s1:  return 'CE', 1, 'PDH Retest - BUY CE'
+    if s1b: return 'CE', 1, 'Above PDH + R1 Retest - BUY CE'
+    if s5:  return 'CE', 5, 'Bear TL Broke UP - BUY CE'
+    if s6:  return 'CE', 6, 'Bull TL Bounce - BUY CE'
+    if s8:  return 'CE', 8, 'Inside Zone R1 Breakout - BUY CE'
+    if s2:  return 'PE', 2, 'PDL Retest - BUY PE'
+    if s2b: return 'PE', 2, 'Below PDL + S1 Retest - BUY PE'
+    if s4:  return 'PE', 4, 'Bull TL Broke DOWN - BUY PE'
+    if s7:  return 'PE', 7, 'Bear TL Rejection - BUY PE'
+    if s9:  return 'PE', 9, 'Inside Zone S1 Breakdown - BUY PE'
+    if inside_zone: return '', 3, 'Inside PDH/PDL zone - waiting'
+    return '', 0, ''
+
+def place_option_order(opt_type, spot_price):
+    sec_id, sym = get_atm_strike(spot_price, opt_type)
+    if not sec_id:
+        log(f'Could not find ATM {opt_type}','ERR')
+        return None, None, None, 0
+    log(f'Buying {sym}','SIG')
+    try:
+        resp = dhan.place_order(
+            security_id=sec_id, exchange_segment=OPT_EXCHANGE,
+            transaction_type=dhan.BUY, quantity=LOT_SIZE,
+            order_type=dhan.MARKET, product_type=dhan.INTRA, price=0
+        )
+        if resp and 'orderId' in resp:
+            log(f'Order placed  ID={resp["orderId"]}  {sym}','OK')
+            return resp['orderId'], sec_id, sym, 0
+        log(f'Order failed: {resp}','ERR')
+    except Exception as e:
+        log(f'Order error: {e}','ERR')
+    return None, None, None, 0
+
+def close_option_order(sec_id, sym):
+    log(f'Closing: {sym}','EXIT')
+    try:
+        resp = dhan.place_order(
+            security_id=sec_id, exchange_segment=OPT_EXCHANGE,
+            transaction_type=dhan.SELL, quantity=LOT_SIZE,
+            order_type=dhan.MARKET, product_type=dhan.INTRA, price=0
+        )
+        if resp and 'orderId' in resp:
+            log(f'Exit placed  ID={resp["orderId"]}','OK')
+            return True
+    except Exception as e:
+        log(f'Exit error: {e}','ERR')
+    return False
+
+def get_option_premium(sec_id):
+    try:
+        resp = dhan.get_positions()
+        if resp and 'data' in resp:
+            for pos in resp['data']:
+                if str(pos.get('securityId')) == str(sec_id):
+                    return float(pos.get('lastTradedPrice', 0))
+    except: pass
+    return 0.0
+
+def get_entry_premium(sec_id):
+    try:
+        resp = dhan.get_positions()
+        if resp and 'data' in resp:
+            for pos in resp['data']:
+                if str(pos.get('securityId')) == str(sec_id):
+                    return float(pos.get('buyAvgPrice', 0))
+    except: pass
+    return 0.0
+
+def run_strategy():
+    print('\n'+'='*55)
+    print(f'  NIFTY OPTIONS LIVE  |  Expiry: {OPT_EXPIRY}')
+    print(f'  SL: Rs.{SL_RS}  TP: Rs.{TP_RS}  Lot: {LOT_SIZE}')
+    print('='*55+'\n')
+    position=None; opt_sec_id=None; opt_symbol=None
+    entry_premium=0.0; trade_count=0; last_refresh=None
+    while True:
+        now = datetime.now()
+        if now.hour==EXIT_HOUR and now.minute>=EXIT_MIN:
+            if position and opt_sec_id:
+                log('Force closing 3:15','EXIT')
+                close_option_order(opt_sec_id, opt_symbol)
+            log('Session ended.','EXIT')
+            break
+        if not (dtime(9,15) <= now.time() <= dtime(EXIT_HOUR,EXIT_MIN)):
+            log('Outside market hours...','INFO')
+            time.sleep(60)
+            continue
+        df = fetch_candles()
+        if df is None or len(df) < RSI_LEN+5:
+            log('Waiting for data...','INFO')
+            time.sleep(CHECK_EVERY)
+            continue
+        curr_spot = df['close'].iloc[-1]
+        need_refresh = (last_refresh is None or (now-last_refresh).seconds >= REFRESH_MINS*60)
+        if need_refresh:
+            log('Refreshing levels...','LEVEL')
+            LEVELS.update(detect_all_levels(df))
+            last_refresh = now
+            print_levels(LEVELS)
+        if position and opt_sec_id:
+            curr_premium = get_option_premium(opt_sec_id)
+            if curr_premium > 0 and entry_premium > 0:
+                pnl_rs = (curr_premium - entry_premium) * LOT_SIZE
+                df_st = df.copy()
+                df_st['st'] = calc_supertrend(df_st)
+                st_bull = bool(df_st['st'].iloc[-1])
+                st_flip = (position=='CE' and not st_bull) or (position=='PE' and st_bull)
+                log(f'IN TRADE {opt_symbol}  Entry={entry_premium:.2f}  Now={curr_premium:.2f}  PnL=Rs.{pnl_rs:,.0f}','INFO')
+                if pnl_rs <= -SL_RS:
+                    log(f'SL HIT  PnL=Rs.{pnl_rs:,.0f}','EXIT')
+                    close_option_order(opt_sec_id,opt_symbol); position=None; opt_sec_id=None
+                elif pnl_rs >= TP_RS:
+                    log(f'TP HIT  PnL=Rs.{pnl_rs:,.0f}','EXIT')
+                    close_option_order(opt_sec_id,opt_symbol); position=None; opt_sec_id=None
+                elif st_flip:
+                    log(f'ST FLIP EXIT  PnL=Rs.{pnl_rs:,.0f}','EXIT')
+                    close_option_order(opt_sec_id,opt_symbol); position=None; opt_sec_id=None
+        if not position:
+            signal, scenario, desc = check_signal(df, LEVELS)
+            rsi_now = calc_rsi(df['close']).iloc[-1]
+            df_st = df.copy(); df_st['st'] = calc_supertrend(df_st)
+            st_str = 'BULL' if df_st['st'].iloc[-1] else 'BEAR'
+            pdh=LEVELS['PDH']; pdl=LEVELS['PDL']
+            zone = 'ABOVE PDH' if curr_spot>pdh>0 else 'BELOW PDL' if curr_spot<pdl>0 else 'INSIDE ZONE'
+            log(f'Spot={curr_spot:.2f}  RSI={rsi_now:.1f}  ST={st_str}  Zone={zone}  Trades={trade_count}','INFO')
+            if signal:
+                log(f'SIGNAL: BUY {signal}  S{scenario}  [{desc}]','SIG')
+                oid,sec_id,sym,_ = place_option_order(signal, curr_spot)
+                if oid:
+                    position=signal; opt_sec_id=sec_id; opt_symbol=sym; trade_count+=1
+                    if trade_count >= MAX_TRADES_PER_DAY:
+                        log(f'Max {MAX_TRADES_PER_DAY} trades done for today - stopping!','INFO')
+                        time.sleep(3)
+                        entry_premium = get_entry_premium(sec_id)
+                        log(f'Entry={entry_premium:.2f}  SL@{entry_premium-SL_PTS:.2f}  TP@{entry_premium+TP_PTS:.2f}','OK')
+                        break
+                    time.sleep(3)
+                    entry_premium = get_entry_premium(sec_id)
+                    log(f'Entry={entry_premium:.2f}  SL@{entry_premium-SL_PTS:.2f}  TP@{entry_premium+TP_PTS:.2f}','OK')
+            elif scenario==3:
+                log(f'S3 - {desc}','INFO')
+        time.sleep(CHECK_EVERY)
+
+print('All functions loaded OK')
+print(f'SL={SL_PTS}pts  TP={TP_PTS}pts  Lot={LOT_SIZE}')
+
+#cell:3
+from datetime import datetime, timedelta
+import pandas as pd
+
+def fetch_candles():
+    try:
+        today = datetime.now().strftime('%Y-%m-%d')
+        from_date = (datetime.now() - timedelta(days=5)).strftime('%Y-%m-%d')
+        resp = dhan.intraday_minute_data(
+            security_id      = SPOT_SECURITY_ID,
+            exchange_segment = SPOT_EXCHANGE,
+            instrument_type  = 'INDEX',
+            from_date        = from_date,
+            to_date          = today
+        )
+        if resp and 'data' in resp:
+            df = pd.DataFrame(resp['data'])
+            df['timestamp'] = pd.to_datetime(df['timestamp'], unit='s')
+            df = df.set_index('timestamp')[['open','high','low','close','volume']].astype(float)
+            df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata').tz_localize(None)
+            if TIMEFRAME > 1:
+                df = df.resample(f'{TIMEFRAME}min').agg({
+                    'open':'first','high':'max','low':'min',
+                    'close':'last','volume':'sum'
+                }).dropna()
+            return df.tail(LOOKBACK_BARS)
+    except Exception as e:
+        log(f'Fetch error: {e}','ERR')
+    return None
+
+print("fetch_candles updated OK")
+
+#cell:4
+df = fetch_candles()
+if df is not None:
+    print(f"Candles OK: {len(df)} bars")
+    print(f"Latest close: {df['close'].iloc[-1]}")
+    LEVELS.update(detect_all_levels(df))
+    print_levels(LEVELS)
+else:
+    print("No data returned")
+
+#cell:5
+run_strategy()
+
+#cell:6
+# EMERGENCY STOP
+import time
+
+# Step 1 - Stop strategy (interrupt the kernel)
+# Press STOP button in Jupyter first!
+
+# Step 2 - Check open positions
+pos = dhan.get_positions()
+if pos and 'data' in pos:
+    for p in pos['data']:
+        if p.get('netQty', 0) != 0:
+            print(f"Open: {p['tradingSymbol']}  Qty={p['netQty']}  LTP={p['lastTradedPrice']}")
+            # Close it
+            resp = dhan.place_order(
+                security_id    = str(p['securityId']),
+                exchange_segment = OPT_EXCHANGE,
+                transaction_type = dhan.SELL,
+                quantity       = abs(int(p['netQty'])),
+                order_type     = dhan.MARKET,
+                product_type   = dhan.INTRA,
+                price          = 0
+            )
+            print(f"Exit order: {resp}")
+else:
+    print("No open positions!")
+
+
+# The code complited.
+
